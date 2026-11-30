@@ -2,6 +2,7 @@ export { ABI } from './ABI.ts';
 export { addressFromBytes } from './addressFromBytes.ts';
 export { bytesFromAddress } from './bytesFromAddress.ts';
 export { Client } from './Client.ts';
+export { ClientError } from '@quentinadam/evm-base';
 export { CreateSmartContractInstruction } from './CreateSmartContractInstruction.ts';
 export { CreateSmartContractInstructionPayload } from './CreateSmartContractInstructionPayload.ts';
 export { CreateSmartContractTransaction } from './CreateSmartContractTransaction.ts';
