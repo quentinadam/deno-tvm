@@ -11,6 +11,7 @@
   "exports": {
     ".": "./src/mod.ts"
   },
+  "sideEffects": false,
   "imports": {
     "@quentinadam/assert": "jsr:@quentinadam/assert@^0.1.20",
     "@quentinadam/base58check": "jsr:@quentinadam/base58check@^0.1.17",
