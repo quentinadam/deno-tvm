@@ -1,5 +1,5 @@
-import { assert } from '@quentinadam/assert';
-import { Client } from './mod.ts';
+import { assert, assertEquals, assertRejects } from '@quentinadam/assert';
+import { Client, type Header } from './mod.ts';
 
 Deno.test('Client sends JSON-RPC and wallet requests through the given fetcher, with the given headers', async () => {
   const requests: { url: string; headers: Headers }[] = [];
@@ -54,6 +54,84 @@ function createClientReplying(reply: unknown) {
   };
   return new Client('https://api.example', { fetcher });
 }
+
+Deno.test('Client gets TVM headers by height, hash and finality through the wallet APIs', async () => {
+  const hash = '00000000000000010ff5414c5cfbe9eae982e8cef7eb2399a39118e1206c8247';
+  const parentHash = '00000000000000001ebf88508a03865c71d452e25f4d51194196a1d22b6653dc';
+  const timestamp = 1529891469000;
+  const header: Header = { hash, parentHash, number: 1, timestamp: new Date(timestamp) };
+  const requests: { url: string; body: unknown }[] = [];
+  const client = new Client('https://api.example', {
+    headers: { 'TRON-PRO-API-KEY': 'key' },
+    fetcher: {
+      async fetch(url, options) {
+        assert(options?.method === 'POST');
+        const headers = new Headers(options.headers);
+        assert(headers.get('TRON-PRO-API-KEY') === 'key' && headers.get('Content-Type') === 'application/json');
+        requests.push({ url, body: JSON.parse(String(options.body)) });
+        return await Promise.resolve(Response.json({
+          blockID: hash,
+          block_header: { raw_data: { parentHash, number: 1, timestamp } },
+        }));
+      },
+    },
+  });
+  assertEquals(await client.getHeaderByNumber(1), header);
+  assertEquals(await client.getHeaderByHash(hash), header);
+  assertEquals(await client.getHeaderByNumber('latest'), header);
+  assertEquals(await client.getHeaderByNumber('finalized'), header);
+  assertEquals(requests, [
+    { url: 'https://api.example/wallet/getblock', body: { id_or_num: '1' } },
+    { url: 'https://api.example/wallet/getblock', body: { id_or_num: hash } },
+    { url: 'https://api.example/wallet/getblock', body: {} },
+    { url: 'https://api.example/walletsolidity/getblock', body: {} },
+  ]);
+});
+
+Deno.test('Client reads finalized headers from a separately configured SolidityNode', async () => {
+  const requests: string[] = [];
+  const client = new Client({
+    jsonRpc: 'https://rpc.example/jsonrpc',
+    wallet: 'https://full.example/wallet',
+    walletSolidity: 'https://solid.example/walletsolidity',
+  }, {
+    fetcher: {
+      async fetch(url) {
+        requests.push(url);
+        return await Promise.resolve(Response.json({}));
+      },
+    },
+  });
+  assert(await client.getHeaderByNumber('finalized') === undefined);
+  assert(await client.getHeaderByNumber(2000000000) === undefined);
+  assertEquals(requests, ['https://solid.example/walletsolidity/getblock', 'https://full.example/wallet/getblock']);
+});
+
+Deno.test('Client never substitutes the latest block for a missing SolidityNode endpoint', async () => {
+  const client = new Client({ jsonRpc: 'https://rpc.example/jsonrpc', wallet: 'https://full.example/wallet' });
+  const error = await assertRejects(() => client.getHeaderByNumber('finalized'));
+  assert(error instanceof Error && error.message === 'A walletSolidity URL is required for finalized headers.');
+});
+
+Deno.test('Client reads the omitted zero height and timestamp of the genesis block', async () => {
+  const hash = '00000000000000001ebf88508a03865c71d452e25f4d51194196a1d22b6653dc';
+  const parentHash = 'e58f33f9baf9305dc6f82b9f1934ea8f0ade2defb951258d50167028c780351f';
+  const client = createClientReplying({ blockID: hash, block_header: { raw_data: { parentHash } } });
+  const header = { hash, parentHash, number: 0, timestamp: new Date(0) };
+  assertEquals(await client.getHeaderByNumber(0), header);
+  assertEquals(await client.getHeaderByHash(hash), header);
+});
+
+Deno.test('Client distinguishes missing TVM headers from errors and malformed replies', async () => {
+  const hash = `0000000000000001${'ab'.repeat(24)}`;
+  assert(await createClientReplying({}).getHeaderByHash(hash) === undefined);
+  const client = createClientReplying({ Error: 'id must be legal block hash.' });
+  const error = await assertRejects(() => client.getHeaderByHash('0x01'));
+  assert(error instanceof Error && error.message === 'id must be legal block hash.');
+  await assertRejects(() => createClientReplying({ blockID: hash }).getHeaderByNumber(1));
+  const incomplete = { blockID: hash, block_header: { raw_data: { parentHash: 'ab'.repeat(32) } } };
+  await assertRejects(() => createClientReplying(incomplete).getHeaderByNumber(1));
+});
 
 Deno.test('Client triggers a smart contract with a zero call value, which the node omits', async () => {
   // Nile reply to { data: '8456cb59', fee_limit: 10000000, call_value: 0 }.

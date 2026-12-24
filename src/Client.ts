@@ -1,4 +1,4 @@
-import { Client as BaseClient, ClientHelper } from '@quentinadam/evm-base';
+import { Client as BaseClient, ClientHelper, type Header } from '@quentinadam/evm-base';
 import * as z from '@quentinadam/zod';
 import { assert } from '@quentinadam/assert';
 import { CreateSmartContractInstruction } from './CreateSmartContractInstruction.ts';
@@ -14,54 +14,98 @@ import { TriggerSmartContractTransaction } from './TriggerSmartContractTransacti
 import { addressFromBytes } from './addressFromBytes.ts';
 import { bytesFromAddress } from './bytesFromAddress.ts';
 
+// Unlike JSON-RPC, getblock returns unprefixed hashes and timestamps in milliseconds.
+const GetBlockResponseSchema = z.union([
+  z.object({ Error: z.string() }).transform(({ Error: error }) => ({ success: false, error } as const)),
+  z.strictObject({}).transform(() => ({ success: true, header: undefined } as const)),
+  z.object({
+    blockID: z.string(),
+    block_header: z.object({
+      raw_data: z.object({
+        parentHash: z.string(),
+        number: z.number().optional(),
+        timestamp: z.number().optional(),
+      }),
+    }),
+  }).transform(({ blockID: hash, block_header: { raw_data: { parentHash, number, timestamp } } }) => {
+    // java-tron omits both zero fields at genesis. The first eight bytes of a block ID encode its height.
+    if (number === undefined || timestamp === undefined) {
+      assert(number === undefined && timestamp === undefined && hash.startsWith('0000000000000000'));
+    }
+    const header = { hash, parentHash, number: number ?? 0, timestamp: new Date(timestamp ?? 0) };
+    return { success: true, header } as const;
+  }),
+]);
+
 export class Client extends BaseClient {
   readonly #walletUrl: string;
+  readonly #walletSolidityUrl?: string;
   readonly #helper: ClientHelper;
   readonly #logger?: { log: (...args: unknown[]) => void };
   readonly #fetcher: { fetch(url: string, options?: RequestInit): Promise<Response> };
   readonly #headers?: Record<string, string>;
 
+  /** With separate endpoints, `walletSolidity` is required only for finalized header lookups. */
   constructor(
-    url: string | { jsonRpc: string; wallet: string },
+    url: string | { jsonRpc: string; wallet: string; walletSolidity?: string },
     { logger, fetcher = { fetch: (url, options) => fetch(url, options) }, headers }: {
       logger?: { log: (...args: unknown[]) => void };
       fetcher?: { fetch(url: string, options?: RequestInit): Promise<Response> };
       headers?: Record<string, string>;
     } = {},
   ) {
-    const { jsonRpcUrl, walletUrl } = (() => {
-      if (typeof url === 'string') {
-        return { jsonRpcUrl: `${url}/jsonrpc`, walletUrl: `${url}/wallet` };
-      } else {
-        return { jsonRpcUrl: url.jsonRpc, walletUrl: url.wallet };
-      }
-    })();
     const helper = new ClientHelper({
       addressFromBytes,
       bytesFromAddress,
       serializeHash: (hash) => '0x' + hash,
       deserializeHash: (hash) => hash.slice(2),
     });
-    super(jsonRpcUrl, { helper, logger, fetcher, headers });
-    this.#walletUrl = walletUrl;
+    const { jsonRpc, wallet, walletSolidity } = typeof url === 'string'
+      ? { jsonRpc: `${url}/jsonrpc`, wallet: `${url}/wallet`, walletSolidity: `${url}/walletsolidity` }
+      : url;
+    super(jsonRpc, { helper, logger, fetcher, headers });
+    this.#walletUrl = wallet;
+    this.#walletSolidityUrl = walletSolidity;
     this.#helper = helper;
     this.#logger = logger;
     this.#fetcher = fetcher;
     this.#headers = headers;
   }
 
-  async #fetch(path: string, options?: { method?: 'GET' | 'POST'; body?: string }): Promise<unknown> {
-    const url = `${this.#walletUrl}${path}`;
-    this.#logger?.log(options?.method ?? 'GET', url, options?.body);
+  async #post(url: string, data: unknown): Promise<unknown> {
+    const body = JSON.stringify(data);
+    this.#logger?.log('POST', url, body);
     const headers = new Headers(this.#headers);
     headers.set('Content-Type', 'application/json');
-    const response = await this.#fetcher.fetch(url, { method: options?.method, headers, body: options?.body });
+    const response = await this.#fetcher.fetch(url, { method: 'POST', headers, body });
     const text = await response.text();
     this.#logger?.log(response.status, text);
     if (!response.ok) {
       throw new Error(`HTTP error ${response.status}: ${text}`);
     }
     return JSON.parse(text);
+  }
+
+  async #getHeader(url: string, idOrNumber?: string): Promise<Header | undefined> {
+    // getblock defaults to the latest header in the requested node's view.
+    const response = await this.#post(`${url}/getblock`, { id_or_num: idOrNumber });
+    const result = GetBlockResponseSchema.parse(response);
+    if (!result.success) throw new Error(result.error);
+    return result.header;
+  }
+
+  async getHeaderByNumber(blockNumber: number | 'finalized' | 'latest'): Promise<Header | undefined> {
+    if (blockNumber === 'finalized') {
+      if (this.#walletSolidityUrl === undefined) {
+        throw new Error('A walletSolidity URL is required for finalized headers.');
+      }
+      return await this.#getHeader(this.#walletSolidityUrl);
+    }
+    return await this.#getHeader(this.#walletUrl, blockNumber === 'latest' ? undefined : String(blockNumber));
+  }
+
+  async getHeaderByHash(hash: string): Promise<Header | undefined> {
+    return await this.#getHeader(this.#walletUrl, hash);
   }
 
   async triggerSmartContract({ from, to, value, data, feeLimit }: {
@@ -74,16 +118,13 @@ export class Client extends BaseClient {
     if (data !== undefined) {
       data = this.#helper.normalizeData(data);
     }
-    const json = await this.#fetch('/triggersmartcontract', {
-      method: 'POST',
-      body: JSON.stringify({
-        owner_address: from,
-        contract_address: to,
-        data: data?.toHex(),
-        fee_limit: feeLimit,
-        call_value: value ?? 0,
-        visible: true,
-      }),
+    const json = await this.#post(`${this.#walletUrl}/triggersmartcontract`, {
+      owner_address: from,
+      contract_address: to,
+      data: data?.toHex(),
+      fee_limit: feeLimit,
+      call_value: value ?? 0,
+      visible: true,
     });
     const expectedData = data?.toHex() ?? '';
     const expectedValue = value ?? 0;
@@ -188,19 +229,16 @@ export class Client extends BaseClient {
     originEnergyLimit?: number;
     feeLimit?: number;
   }): Promise<CreateSmartContractTransaction> {
-    const json = await this.#fetch('/deploycontract', {
-      method: 'POST',
-      body: JSON.stringify({
-        owner_address: from,
-        abi: '[]',
-        bytecode: data.toHex(),
-        call_value: value ?? 0,
-        consume_user_resource_percent: consumeUserResourcePercent,
-        origin_energy_limit: originEnergyLimit,
-        fee_limit: feeLimit,
-        name: name ?? '',
-        visible: true,
-      }),
+    const json = await this.#post(`${this.#walletUrl}/deploycontract`, {
+      owner_address: from,
+      abi: '[]',
+      bytecode: data.toHex(),
+      call_value: value ?? 0,
+      consume_user_resource_percent: consumeUserResourcePercent,
+      origin_energy_limit: originEnergyLimit,
+      fee_limit: feeLimit,
+      name: name ?? '',
+      visible: true,
     });
     // The node omits each field whose value is proto3's zero.
     const expected = <T>(field: string, expectedValue: T) => {
@@ -291,10 +329,7 @@ export class Client extends BaseClient {
     if (typeof bytes === 'string') {
       bytes = this.#helper.deserializeBytes(bytes);
     }
-    const json = await this.#fetch('/broadcasthex', {
-      method: 'POST',
-      body: JSON.stringify({ transaction: bytes.toHex() }),
-    });
+    const json = await this.#post(`${this.#walletUrl}/broadcasthex`, { transaction: bytes.toHex() });
     const { txid } = z.object({
       result: z.literal(true),
       code: z.literal('SUCCESS'),
