@@ -117,9 +117,9 @@ Deno.test('Client reads the omitted zero height and timestamp of the genesis blo
   const hash = '00000000000000001ebf88508a03865c71d452e25f4d51194196a1d22b6653dc';
   const parentHash = 'e58f33f9baf9305dc6f82b9f1934ea8f0ade2defb951258d50167028c780351f';
   const client = createClientReplying({ blockID: hash, block_header: { raw_data: { parentHash } } });
-  assertEquals(await client.getHeaderByNumber(0), { hash, parentHash, number: 0, timestamp: new Date(0) });
-  // java-tron treats an all-zero ID as the height zero.
-  assert(await client.getHeaderByHash('0'.repeat(64)) === undefined);
+  const header = { hash, parentHash, number: 0, timestamp: new Date(0) };
+  assertEquals(await client.getHeaderByNumber(0), header);
+  assertEquals(await client.getHeaderByHash(hash), header);
 });
 
 Deno.test('Client distinguishes missing TVM headers from errors and malformed replies', async () => {

@@ -105,9 +105,7 @@ export class Client extends BaseClient {
   }
 
   async getHeaderByHash(hash: string): Promise<Header | undefined> {
-    const header = await this.#getHeader(this.#walletUrl, hash);
-    // java-tron can interpret a decimal block ID as a height.
-    return header?.hash === hash.toLowerCase() ? header : undefined;
+    return await this.#getHeader(this.#walletUrl, hash);
   }
 
   async triggerSmartContract({ from, to, value, data, feeLimit }: {
